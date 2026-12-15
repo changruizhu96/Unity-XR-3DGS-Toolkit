@@ -678,7 +678,7 @@ MonoBehaviour:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1013121413}
-  m_Enabled: 1
+  m_Enabled: 0
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: 71a155ece80369d4e99bdaf5e59169b5, type: 3}
   m_Name: 
@@ -816,7 +816,7 @@ MonoBehaviour:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1123918908}
-  m_Enabled: 1
+  m_Enabled: 0
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: 2d8affdff7ba47d892cc734baac9ac71, type: 3}
   m_Name: 
@@ -839,6 +839,8 @@ MonoBehaviour:
   raycastManager: {fileID: 1123918909}
   mainCamera: {fileID: 1560757180}
   anchorHolder: {fileID: 4671240316000085047}
+  roomDepthManager: {fileID: 1013121414}
+  raysPerFrame: 512
   density: 128
   maxScanDistance: 5
   scanInterval: 0.1

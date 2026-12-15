@@ -61,7 +61,7 @@ For metric-scale reconstructions, leave `Estimate Scaling` disabled to preserve 
 **Then scan and align with the included scenes:**
 
 1. **Connect Quest through Meta Horizon Link.** Enable spatial data access in the PC app's Developer settings and accept the headset's spatial-data permission prompt.
-2. **Scan:** open `Assets/Scenes/Room Scanner.unity`, enter Play Mode, and hold or repeatedly press the left controller's **X** while moving around the room. Release X to pause continuous scanning.
+2. **Scan:** open `Assets/Scenes/Room Scanner.unity` in the Windows Editor and enter Play Mode. Hold **X** on the left controller while looking slowly around the room. Release **X** to pause. Allow about half a second per view at 72 FPS with the [default OpenXR settings](#room-scanner-performance).
 3. **Save:** press the right controller's **B**. Wait for both point-cloud and anchor UUID save confirmations in the Console, then stop Play Mode.
 4. **Import:** open `Assets/Scenes/Alignment Demo.unity`. Use `Tools > Gaussian Splats > Create GaussianSplatAsset` with `Quality = Very High`, then assign the asset to the existing `3dgs` object's renderer.
 5. **Bake:** under `Baking & Debug`, click **Apply Default Settings**, check that the ROI covers the room, then click **Bake & Generate Asset** and wait for completion. [ROI and filter details](#3dgs-point-cloud-preprocessing).
@@ -240,7 +240,7 @@ The toolkit supports three target-capture workflows:
 
 These workflows map to four `Target Format` modes in `AllInOneRegistration`. Quest environment setup uses `effectMesh`, or the legacy `roomMesh` option for older Meta scene components.
 
-`preScan` and `realTimeScan` use the same underlying target-generation and registration path: the Quest Environment Depth scanner produces a point cloud, which is then aligned with the reconstructed source through the same TEASER/GICP pipeline. The difference is how the workflow is organized. `preScan` saves the scan and anchor for a later alignment session, while `realTimeScan` passes the scanner points directly to alignment in the same scene and session.
+`preScan` and `realTimeScan` use the same TEASER/GICP registration pipeline. With `preScan`, Room Scanner uses native OpenXR environment raycasts over Link and saves the point cloud and anchor for a later session. With `realTimeScan`, Alignment Demo uses its embedded Environment Depth scanner and passes the points directly to registration.
 
 When `Allow Repeated Alignment` is enabled, pressing `Y` after the initial alignment reruns registration with the retained target data in `preScan`, `roomMesh`, and `effectMesh` modes. In `realTimeScan`, X can add scan coverage before Y runs the next alignment. Repeated alignment refreshes the source point cloud in its current pose, so each pass acts as an incremental refinement.
 
@@ -250,8 +250,8 @@ For custom scenes, the `AllInOneRegistration` defaults are `Align`, `effectMesh`
 
 | Target format | Recommended use | Target data | Main tradeoff |
 | --- | --- | --- | --- |
-| `preScan` | Separated, reusable scan/alignment workflow | Environment Depth scanner point cloud loaded with its saved anchor data | Requires a separate scan/save/load stage |
-| `realTimeScan` | Integrated scan/alignment workflow | The same Environment Depth scanner point cloud passed directly from memory | Fewer handoff steps; scanner and 3DGS rendering must be isolated at runtime |
+| `preScan` | Separated, reusable scan/alignment workflow | Room Scanner point cloud loaded with its saved anchor data | Requires a separate scan/save/load stage |
+| `realTimeScan` | Integrated scan/alignment workflow | Environment Depth scanner point cloud passed directly from memory | Fewer handoff steps. Scanner and 3DGS rendering must be isolated at runtime. |
 | `effectMesh` | Quest built-in environment setup; recommended for new scenes using this workflow | Global scene mesh exposed through Effect Mesh | No separate toolkit scan; target detail and accuracy depend on the headset's captured mesh |
 | `roomMesh` (legacy) | The same built-in environment setup workflow in older MRUK scenes | Scene mesh exposed through Room Mesh Event | Retained for compatibility; use `effectMesh` for new scenes |
 
@@ -284,23 +284,28 @@ Capture the room through Quest's environment setup, then use its global scene me
 
 This workflow avoids a separate toolkit depth scan by using the headset's captured scene mesh.
 
-### Environment Depth Scanning Performance
+### Room Scanner performance
 
-Both included scenes use `Scan Interval = 0.1` seconds: holding X runs one scan, waits 0.1 seconds, and repeats while X remains held (roughly at most 10 scans/second at normal time scale; scan time and frame scheduling lower the actual rate). Repeated presses share the same scan coroutine rather than starting parallel scans. Very rapid taps may not each produce a separate scan.
+**Room Scanner now avoids the high GPU load we observed during Quest Link scans.** In the Windows Unity Editor, the scene uses native OpenXR environment raycasts by default and keeps `EnvironmentDepthManager` and `EnvironmentRaycastManager` disabled. The project's Standalone OpenXR settings already enable **Meta Quest: Raycasts**.
 
-At the scene preset `Density = high (128)`, each scan synchronously calls raycast 128 × 128 = **16,384 times** before yielding. Keyframe selection happens after capture, so its 0.35-second minimum interval does not throttle this work. Increase `Scan Interval` to scan less frequently, or reduce `Density` to lower the work per scan.
+Before entering Play Mode, select **Quest Scanner > Scan Settings** to adjust the scan.
 
-With Meta Horizon Link `208.0.0.84.535`, we observed GPU utilization reaching approximately **90% during Environment Depth scanning**, with frame drops during target capture. We suspect a Meta Depth API/runtime issue.
+- **Density** sets the grid size for one sweep. The default `high (128)` covers 128 × 128 directions, or 16,384 rays.
+- **Rays Per Frame** limits work per Unity frame. At the default `512`, a full sweep takes 32 frames (about 0.44 seconds at 72 FPS). At `256`, the same sweep takes 64 frames (about 0.89 seconds). **Scan Interval** only applies to the Environment Depth fallback.
 
-In the included Alignment Demo, pressing **Y** to finish target capture and begin registration automatically deactivates the scanner and its `EnvironmentDepthManager`, shutting down the Depth API. The scan-related slowdown was no longer observed during subsequent alignment and visual comparison in this setup. Pressing **X** to resume scanning reactivates depth capture and may bring back the slowdown. Loading a saved Pre-Scan target for alignment does not require active depth capture.
+Hold **X** and move slowly. Each sweep uses the view from its first frame. The point cloud updates while you hold **X**. Releasing **X** ends the current sweep. A short tap can show points without meeting the default keyframe threshold of 512 valid hits. This threshold is independent of **Rays Per Frame**. Press **B** to save the scan and anchor.
+
+**Environment Depth fallback.** Set **Rays Per Frame** to `0` before Play to use Environment Depth. Room Scanner also uses this path outside the Windows Editor. On Meta Horizon Link `208.0.0.84.535`, we observed about 90% GPU utilization and frame drops during Environment Depth capture.
+
+**Alignment Demo** still uses Environment Depth in `realTimeScan` mode. Press **Y** to stop depth capture and begin registration, or **X** to resume scanning. Loading a saved `preScan` target requires no active depth capture.
 
 ### Separated Workflow: Pre-Scan / Quest 3 Scanner
 
 Room Scanner saves the target points and spatial anchor; Alignment Demo loads them for registration. Use this workflow to reuse a saved room scan across alignment sessions.
 
 1. Open `Assets/Scenes/Room Scanner.unity`.
-2. Run the scene on Quest.
-3. Hold or repeatedly press `X` to scan the physical environment.
+2. Enter Play Mode in the Windows Editor with Quest Link connected.
+3. Hold `X` to scan the physical environment. Release to pause.
 4. Press `B` to create a spatial anchor and save the scanned point cloud. With the included scene's defaults, this writes `alignment_scan.bytes` and `alignment_scan.txt` to `Application.persistentDataPath`. Wait for both point-cloud and anchor-file save confirmations before stopping Play Mode.
 5. Open `Assets/Scenes/Alignment Demo.unity`.
 6. Keep the demo's `Workflow Mode = Align` preset.
@@ -322,7 +327,7 @@ The scanner stores:
 
 ### Real-Time Scan Workflow
 
-This workflow integrates the same Environment Depth scanner and point-cloud registration path used by `preScan` into one scene and session. Instead of saving and reloading the target, it passes the accumulated scanner points directly from memory to alignment. The toolkit suspends 3DGS rendering while scanning and deactivates the scanner before alignment. Prefer **Pre-Scan / Quest 3 Scanner** when you want a reusable saved target or separate scan/alignment stages; use **Quest Environment Setup** when you want the headset to prepare the scene mesh without a separate toolkit scan.
+Alignment Demo uses its embedded Environment Depth scanner and registers the point cloud in the same session. Instead of saving and reloading the target, it passes the accumulated scanner points directly from memory to alignment. The toolkit suspends 3DGS rendering while scanning and deactivates the scanner before alignment. Prefer **Pre-Scan / Quest 3 Scanner** when you want a reusable saved target or separate scan/alignment stages; use **Quest Environment Setup** when you want the headset to prepare the scene mesh without a separate toolkit scan.
 
 1. Open `Assets/Scenes/Alignment Demo.unity`.
 2. Set `Target Format` to `realTimeScan`.

@@ -9,6 +9,11 @@ using UnityEngine.Rendering;
 using UnityEngine.VFX;
 using Meta.XR;
 using Meta.XR.BuildingBlocks;
+#if UNITY_EDITOR_WIN
+using UnityEngine.XR.ARSubsystems;
+using UnityEngine.XR.Management;
+using UnityEngine.XR.OpenXR.Features.Meta;
+#endif
 
 namespace Appletea.Dev.PointCloud
 {
@@ -28,6 +33,9 @@ namespace Appletea.Dev.PointCloud
         [SerializeField] private Camera mainCamera;
         [SerializeField] private GameObject anchorHolder;
 
+        [SerializeField] private Meta.XR.EnvironmentDepth.EnvironmentDepthManager roomDepthManager;
+        [Tooltip("Quest Link in the Windows Editor. Hold X to cast up to this many rays each frame. Set to zero before Play to use Environment Depth.")]
+        [Min(0)] [SerializeField] private int raysPerFrame;
         [SerializeField] private Density density = Density.medium;
         [SerializeField] private float maxScanDistance = 5f;
         [SerializeField] private float scanInterval = 0.2f;
@@ -107,6 +115,15 @@ namespace Appletea.Dev.PointCloud
 
         // Runtime state
         private Coroutine scanCoroutine;
+#if UNITY_EDITOR_WIN
+        private MetaOpenXRRaycastSubsystem linkRaycaster;
+        private bool startedLinkRaycaster;
+        private Transform trackingSpace;
+        private ScanFrame linkFrame;
+        private int nextRay;
+        private Vector3 nearCorner, nearStepX, nearStepY;
+        private float previousDepth;
+#endif
         private OVRSpatialAnchor currentAnchor;
         private float lastVfxRefreshTime;
         private bool anchorCreateListenerRegistered;
@@ -199,6 +216,31 @@ namespace Appletea.Dev.PointCloud
                     return;
                 }
 
+#if UNITY_EDITOR_WIN
+                if (raysPerFrame > 0)
+                {
+                    var loader = XRGeneralSettings.Instance?.Manager?.activeLoader;
+                    linkRaycaster = loader?.GetLoadedSubsystem<XRRaycastSubsystem>() as MetaOpenXRRaycastSubsystem;
+                    var rig = mainCamera.GetComponentInParent<OVRCameraRig>();
+                    trackingSpace = rig != null ? rig.trackingSpace : null;
+                    if (linkRaycaster == null || trackingSpace == null)
+                    {
+                        Debug.LogError("[Quest3PointCloudScanner] Quest Link requires Meta Quest: Raycasts and an OVRCameraRig. Check OpenXR settings and the headset connection.");
+                        enabled = false;
+                        return;
+                    }
+                    raycastManager.enabled = false;
+                    if (roomDepthManager != null) roomDepthManager.enabled = false;
+                    StartLinkRaycaster();
+                }
+                else
+#endif
+                if (roomDepthManager != null)
+                {
+                    roomDepthManager.enabled = true;
+                    raycastManager.enabled = true;
+                }
+
                 Debug.Log("[Quest3PointCloudScanner] Ready. Hold 'X' to scan, press 'B' to create anchor and save point cloud.");
             }
             else
@@ -230,12 +272,18 @@ namespace Appletea.Dev.PointCloud
 
             if (OVRInput.GetDown(OVRInput.RawButton.B))
             {
+#if UNITY_EDITOR_WIN
+                FinishLinkFrame();
+#endif
                 CreateAnchorAndSavePointCloud();
             }
         }
 
         public void BeginScanning()
         {
+#if UNITY_EDITOR_WIN
+            if (linkRaycaster != null) StartLinkRaycaster();
+#endif
             forceNextScanAsKeyframe = true;
 
             if (!pointCloudVFX.gameObject.activeSelf)
@@ -249,16 +297,26 @@ namespace Appletea.Dev.PointCloud
             }
 
             lastVfxRefreshTime = float.NegativeInfinity;
-            pointCloudVFX.Play();
         }
 
         private IEnumerator ScanLoopCoroutine()
         {
             while (OVRInput.Get(OVRInput.RawButton.X))
             {
+#if UNITY_EDITOR_WIN
+                if (linkRaycaster != null)
+                {
+                    CaptureLinkBatch();
+                    yield return null;
+                    continue;
+                }
+#endif
                 PerformScanAndUpdateVFX();
                 yield return new WaitForSeconds(scanInterval);
             }
+#if UNITY_EDITOR_WIN
+            FinishLinkFrame();
+#endif
             // Push one final refresh when scanning stops.
             UpdateVFXFromStoredPoints(forceUpload: true);
             scanCoroutine = null;
@@ -374,6 +432,72 @@ namespace Appletea.Dev.PointCloud
             }
         }
 
+#if UNITY_EDITOR_WIN
+        private void StartLinkRaycaster()
+        {
+            if (linkRaycaster.running) return;
+            linkRaycaster.Start();
+            startedLinkRaycaster = true;
+        }
+
+        private void CaptureLinkBatch()
+        {
+            if (linkFrame == null)
+            {
+                // Keep one perspective grid for the entire sweep so fusion sees spatial neighbours.
+                int size = (int)density;
+                linkFrame = CreateScanFrame(size, 1);
+                nearCorner = mainCamera.ViewportPointToRay(Vector3.zero).origin;
+                nearStepX = (mainCamera.ViewportPointToRay(Vector3.right).origin - nearCorner) / (size - 1);
+                nearStepY = (mainCamera.ViewportPointToRay(Vector3.up).origin - nearCorner) / (size - 1);
+                nextRay = 0;
+            }
+
+            var frame = linkFrame;
+            var toSession = trackingSpace.worldToLocalMatrix;
+            var toWorld = trackingSpace.localToWorldMatrix;
+            int count = Mathf.Clamp(raysPerFrame, 1, frame.points.Length - nextRay);
+            int end = nextRay + count;
+            for (; nextRay < end; nextRay++)
+            {
+                int x = nextRay % frame.width;
+                int y = nextRay / frame.width;
+                if (x == 0) previousDepth = -1f;
+                Vector3 origin = nearCorner + x * nearStepX + y * nearStepY;
+                Vector3 direction = (origin - frame.cameraPosition).normalized;
+                var ray = new Ray(toSession.MultiplyPoint3x4(origin), toSession.MultiplyVector(direction));
+                var result = linkRaycaster.RaycastEnvironment(ray, maxScanDistance);
+                if (result.status.IsError())
+                {
+                    // The OpenXR raycaster starts asynchronously. Retry this ray next frame.
+                    if (nextRay == 0) linkFrame = null;
+                    break;
+                }
+                if (result.value.hitStatus != UnityEngine.XR.OpenXR.Features.Meta.EnvironmentRaycastHitStatus.Hit)
+                {
+                    previousDepth = -1f;
+                    continue;
+                }
+
+                Vector3 point = toWorld.MultiplyPoint3x4(result.value.hit.pose.position);
+                frame.viewDirections[nextRay] = direction;
+                if (StoreHit(frame, nextRay, point, ref previousDepth))
+                    AddScannedPoint(point);
+            }
+
+            if (nextRay == frame.points.Length) FinishLinkFrame();
+            UpdateVFXFromStoredPoints(forceUpload: false);
+        }
+
+        private void FinishLinkFrame()
+        {
+            if (linkFrame == null) return;
+            TryAcceptKeyframe(linkFrame, forceNextScanAsKeyframe);
+            if (linkFrame.validCount >= minKeyframeValidHits) forceNextScanAsKeyframe = false;
+            linkFrame = null;
+        }
+#endif
+
         private void PerformScanAndUpdateVFX()
         {
             ScanFrame frame = CaptureScanFrame((int)density);
@@ -391,7 +515,13 @@ namespace Appletea.Dev.PointCloud
             }
 
             List<Vector3> pointsToRender = GetPointsToRender();
+            int previousCount = pointCloudVFX.GetInt(PointCountID);
             UploadPointsToVFX(pointsToRender);
+            // PointVFX reads PointCount once per burst and indexes the buffer by particle ID.
+            if (pointsToRender.Count != previousCount)
+            {
+                pointCloudVFX.Reinit();
+            }
             lastVfxRefreshTime = Time.unscaledTime;
         }
 
@@ -430,20 +560,12 @@ namespace Appletea.Dev.PointCloud
             StoreFramePoints(CaptureScanFrame(sampleSize));
         }
 
-        private ScanFrame CaptureScanFrame(int sampleSize)
+        private ScanFrame CreateScanFrame(int sampleSize, int stride)
         {
-            int stride = GetSamplingStride(sampleSize);
-            float fovY = mainCamera.fieldOfView;
-            float fovX = Camera.VerticalToHorizontalFieldOfView(fovY, mainCamera.aspect);
-            float halfHeight = Mathf.Tan(fovY * 0.5f * Mathf.Deg2Rad);
-            float halfWidth = Mathf.Tan(fovX * 0.5f * Mathf.Deg2Rad);
-             
-            float stepX = (halfWidth * 2) / (sampleSize > 1 ? sampleSize - 1 : 1);
-            float stepY = (halfHeight * 2) / (sampleSize > 1 ? sampleSize - 1 : 1);
             int width = GetSampleGridCount(sampleSize, stride);
             int height = width;
             int sampleCount = width * height;
-            ScanFrame frame = new ScanFrame
+            return new ScanFrame
             {
                 frameId = nextScanFrameId++,
                 timestamp = Time.unscaledTime,
@@ -458,8 +580,38 @@ namespace Appletea.Dev.PointCloud
                 validMask = new byte[sampleCount],
                 bounds = new Bounds()
             };
+        }
 
-            bool hasBounds = false;
+        private bool StoreHit(ScanFrame frame, int index, Vector3 point, ref float lastDepth)
+        {
+            float distance = Vector3.Distance(point, frame.cameraPosition);
+            if (point == Vector3.zero || !(distance <= maxScanDistance) ||
+                (lastDepth > 0f && Mathf.Abs(distance - lastDepth) > edgeThreshold))
+            {
+                lastDepth = -1f;
+                return false;
+            }
+
+            frame.points[index] = point;
+            frame.validMask[index] = 1;
+            if (frame.validCount == 0) frame.bounds = new Bounds(point, Vector3.zero);
+            else frame.bounds.Encapsulate(point);
+            frame.validCount++;
+            lastDepth = distance;
+            return true;
+        }
+
+        private ScanFrame CaptureScanFrame(int sampleSize)
+        {
+            int stride = GetSamplingStride(sampleSize);
+            float fovY = mainCamera.fieldOfView;
+            float fovX = Camera.VerticalToHorizontalFieldOfView(fovY, mainCamera.aspect);
+            float halfHeight = Mathf.Tan(fovY * 0.5f * Mathf.Deg2Rad);
+            float halfWidth = Mathf.Tan(fovX * 0.5f * Mathf.Deg2Rad);
+
+            float stepX = (halfWidth * 2) / (sampleSize > 1 ? sampleSize - 1 : 1);
+            float stepY = (halfHeight * 2) / (sampleSize > 1 ? sampleSize - 1 : 1);
+            ScanFrame frame = CreateScanFrame(sampleSize, stride);
 
             for (int z = 0, gy = 0; z < sampleSize; z += stride, gy++)
             {
@@ -467,7 +619,7 @@ namespace Appletea.Dev.PointCloud
 
                 for (int x = 0, gx = 0; x < sampleSize; x += stride, gx++)
                 {
-                    int index = gy * width + gx;
+                    int index = gy * frame.width + gx;
                     float viewX = -halfWidth + x * stepX;
                     float viewY = -halfHeight + z * stepY;
                     
@@ -477,49 +629,10 @@ namespace Appletea.Dev.PointCloud
                     Ray ray = mainCamera.ViewportPointToRay(new Vector3(u, v, 0));
                     frame.viewDirections[index] = ray.direction.normalized;
 
-                    if (raycastManager.Raycast(ray, out EnvironmentRaycastHit hit, maxScanDistance))
-                    {
-                        float dist = Vector3.Distance(hit.point, mainCamera.transform.position);
-
-                        if (hit.point != Vector3.zero && dist <= maxScanDistance)
-                        {
-                            bool isEdgeArtifact = false;
-                            if (lastValidDepth > 0)
-                            {
-                                float depthDelta = Mathf.Abs(dist - lastValidDepth);
-                                if (depthDelta > edgeThreshold) isEdgeArtifact = true;
-                            }
-
-                            if (!isEdgeArtifact)
-                            {
-                                frame.points[index] = hit.point;
-                                frame.validMask[index] = 1;
-                                frame.validCount++;
-                                if (hasBounds)
-                                {
-                                    frame.bounds.Encapsulate(hit.point);
-                                }
-                                else
-                                {
-                                    frame.bounds = new Bounds(hit.point, Vector3.zero);
-                                    hasBounds = true;
-                                }
-                                lastValidDepth = dist;
-                            }
-                            else
-                            {
-                                lastValidDepth = -1f; 
-                            }
-                        }
-                        else
-                        {
-                            lastValidDepth = -1f;
-                        }
-                    }
+                    if (raycastManager.Raycast(ray, out Meta.XR.EnvironmentRaycastHit hit, maxScanDistance))
+                        StoreHit(frame, index, hit.point, ref lastValidDepth);
                     else
-                    {
                         lastValidDepth = -1f;
-                    }
                 }
             }
 
@@ -1180,6 +1293,11 @@ namespace Appletea.Dev.PointCloud
 
         private void OnDisable()
         {
+#if UNITY_EDITOR_WIN
+            linkFrame = null;
+            if (startedLinkRaycaster && linkRaycaster.running) linkRaycaster.Stop();
+            startedLinkRaycaster = false;
+#endif
             if (scanCoroutine != null)
             {
                 StopCoroutine(scanCoroutine);

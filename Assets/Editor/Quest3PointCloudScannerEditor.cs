@@ -36,6 +36,7 @@ public class Quest3PointCloudScannerEditor : Editor
         if (!isLoadMode)
         {
             DrawProperty("raycastManager");
+            DrawProperty("roomDepthManager");
             DrawProperty("mainCamera");
             DrawProperty("anchorCoreBlock");
         }
@@ -76,16 +77,26 @@ public class Quest3PointCloudScannerEditor : Editor
     {
         EditorGUILayout.Space(8);
         EditorGUILayout.LabelField("Scan Settings", EditorStyles.boldLabel);
+        var rays = serializedObject.FindProperty("raysPerFrame");
+        using (new EditorGUI.DisabledScope(Application.isPlaying))
+            EditorGUILayout.PropertyField(rays);
+        bool link = rays.intValue > 0;
         DrawProperty("density");
+        if (link)
+        {
+            int size = serializedObject.FindProperty("density").intValue;
+            int frames = Mathf.CeilToInt((float)(size * size) / rays.intValue);
+            EditorGUILayout.HelpBox($"Quest Link (Windows Editor): hold X for {frames} frames per {size} x {size} sweep. Release to pause. Set Rays Per Frame to 0 for Environment Depth.", MessageType.Info);
+        }
         DrawProperty("maxScanDistance");
-        DrawProperty("scanInterval");
+        if (!link) DrawProperty("scanInterval");
         DrawProperty("edgeThreshold");
 
         EditorGUILayout.Space(8);
         EditorGUILayout.LabelField("Performance Guard", EditorStyles.boldLabel);
         DrawProperty("vfxRefreshInterval");
         DrawProperty("hardUploadPointCap");
-        DrawProperty("maxRaycastsPerTick");
+        if (!link) DrawProperty("maxRaycastsPerTick");
 
         EditorGUILayout.Space(8);
         EditorGUILayout.LabelField("Post-Processing", EditorStyles.boldLabel);
